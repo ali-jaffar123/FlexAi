@@ -1,0 +1,66 @@
+{
+  "feature_order": ["elbow", "shoulder", "hip", "knee", "body"],
+  "features": {
+    "elbow": [11, 13, 15],
+    "shoulder": [13, 11, 23],
+    "hip": [11, 23, 25],
+    "knee": [23, 25, 27],
+    "body": [11, 23, 27]
+  },
+  "exercises": {
+    "push_up": {
+      "name": "Push-ups", "met": 8.0, "hold": false,
+      "rep": { "feature": "elbow", "low": 90, "high": 155 },
+      "rules": [{ "feature": "hip", "min": 160, "msg": "Keep your body in a straight line - don't sag or pike your hips" }]
+    },
+    "squat": {
+      "name": "Squats", "met": 5.0, "hold": false,
+      "rep": { "feature": "knee", "low": 100, "high": 160 },
+      "rules": [
+        { "feature": "hip", "min": 45, "msg": "Chest up - you're leaning too far forward" },
+        { "feature": "knee", "min": 55, "msg": "Too deep - control the descent" }
+      ]
+    },
+    "lunges": {
+      "name": "Lunges", "met": 4.0, "hold": false,
+      "rep": { "feature": "knee", "low": 110, "high": 160 },
+      "rules": [
+        { "feature": "hip", "min": 140, "msg": "Keep your torso upright" },
+        { "feature": "knee", "min": 70, "msg": "Don't drop too low - stop around 90 degrees" }
+      ]
+    },
+    "plank": {
+      "name": "Plank", "met": 3.0, "hold": true, "rep": null,
+      "rules": [{ "feature": "body", "min": 165, "msg": "Hips sagging or piking - squeeze core and glutes" }]
+    },
+    "jumping_jacks": {
+      "name": "Jumping Jacks", "met": 8.0, "hold": false,
+      "rep": { "feature": "shoulder", "low": 40, "high": 130 },
+      "rules": [{ "feature": "elbow", "min": 150, "msg": "Keep your arms straight" }]
+    },
+    "bicep_curls": {
+      "name": "Bicep Curls", "met": 3.5, "hold": false,
+      "rep": { "feature": "elbow", "low": 60, "high": 150 },
+      "rules": [{ "feature": "shoulder", "max": 35, "msg": "Pin your elbows to your sides - don't swing" }]
+    },
+    "shoulder_press": {
+      "name": "Shoulder Press", "met": 5.0, "hold": false,
+      "rep": { "feature": "elbow", "low": 100, "high": 155 },
+      "rules": [{ "feature": "hip", "min": 160, "msg": "Don't arch your back - brace your core" }]
+    },
+    "deadlifts": {
+      "name": "Deadlifts", "met": 6.0, "hold": false,
+      "rep": { "feature": "hip", "low": 110, "high": 160 },
+      "rules": [{ "feature": "knee", "min": 110, "msg": "Hinge at the hips - don't squat the weight" }]
+    },
+    "russian_twists": {
+      "name": "Russian Twists", "met": 4.5, "hold": true, "rep": null,
+      "rules": [{ "feature": "hip", "min": 80, "max": 150, "msg": "Hold a V-sit - lean back ~45 degrees with chest lifted" }]
+    },
+    "pull_ups": {
+      "name": "Pull-ups", "met": 8.0, "hold": false,
+      "rep": { "feature": "elbow", "low": 80, "high": 150 },
+      "rules": [{ "feature": "hip", "min": 150, "msg": "Don't kip or swing - keep your body straight" }]
+    }
+  }
+}
