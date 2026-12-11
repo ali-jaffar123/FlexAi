@@ -12,16 +12,22 @@ import SkeletonOverlay from '../components/SkeletonOverlay';
 import { usePoseEngine } from '../hooks/usePoseEngine';
 import { POSE_TASK_FILE, TARGET_FPS } from '../ml/models';
 import {
-  Debouncer, RepCounter, Smoother, avgFeature, buildPostureInput, computeFeatures, evaluateRules,
+  FormStatus, RepCounter, Smoother, StatusFilter, avgFeature, buildPostureInput, computeFeatures, evaluateForm,
 } from '../ml/postureEvaluator';
-import { EXERCISES, EXERCISE_IDS, ExerciseId, REFERENCE_VIDEOS } from '../data/exercises';
+import { EXERCISES, EXERCISE_IDS, ExerciseId, FEATURE_TRIPLETS, REFERENCE_VIDEOS } from '../data/exercises';
 import { useAppStore } from '../store/useAppStore';
 import { workoutKcal } from '../utils/calories';
 import type { LM } from '../utils/geometry';
 import type { ExercisesStackParams } from '../navigation/RootNavigator';
 
-type Feedback = { landmarks: LM[]; ok: boolean; visible: boolean; messages: string[]; bad: Set<number>; reps: number; score: number | null };
-const EMPTY: Feedback = { landmarks: [], ok: true, visible: false, messages: [], bad: new Set(), reps: 0, score: null };
+type Feedback = {
+  landmarks: LM[]; status: FormStatus; messages: string[]; bad: Set<number>; warn: Set<number>;
+  reps: number; formScore: number | null; angle: number | null;
+};
+const EMPTY: Feedback = { landmarks: [], status: 'good', messages: [], bad: new Set(), warn: new Set(), reps: 0, formScore: null, angle: null };
+const STATUS_COLOR: Record<FormStatus, string> = {
+  good: 'rgba(34,197,94,0.85)', warn: 'rgba(245,158,11,0.92)', bad: 'rgba(239,68,68,0.9)', unseen: 'rgba(239,68,68,0.9)',
+};
 
 export default function WorkoutScreen({ route, navigation }: NativeStackScreenProps<ExercisesStackParams, 'Workout'>) {
   const exId = route.params.exerciseId as ExerciseId;
@@ -41,9 +47,11 @@ export default function WorkoutScreen({ route, navigation }: NativeStackScreenPr
   const [seconds, setSeconds] = useState(0);
 
   const reps = useRef(new RepCounter());
-  const debounce = useRef(new Debouncer(3));
+  const filter = useRef(new StatusFilter());
+  const lastIssue = useRef<{ messages: string[]; bad: Set<number>; warn: Set<number> }>({ messages: [], bad: new Set(), warn: new Set() });
   const smoother = useRef(new Smoother());
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shallowUntil = useRef(0); // after a half-rep the skeleton stays amber for a moment
 
   useEffect(() => { if (!hasPermission) requestPermission(); }, [hasPermission, requestPermission]);
   useEffect(() => {
@@ -63,42 +71,70 @@ export default function WorkoutScreen({ route, navigation }: NativeStackScreenPr
     const raw = result.results?.[0]?.landmarks?.[0];
     if (!raw || raw.length < 33) {
       smoother.current.reset();
-      setFb({ ...EMPTY, ok: false, messages: ['No person detected - step into the frame'] });
+      filter.current.reset();
+      setFb({ ...EMPTY, status: 'unseen', messages: ['No person detected - step into the frame'] });
       return;
     }
     const { w, h } = sizeRef.current;
     const frame = vc.getFrameDims(result);
     const lmsRaw: LM[] = raw.map(l => {
       const p = vc.convertPoint(frame, { x: l.x, y: l.y }); // rotation, mirroring and crop handled by the library
-      return { x: p.x / w, y: p.y / h, v: l.visibility ?? l.presence ?? 1 };
+      const x = p.x / w, y = p.y / h;
+      // MediaPipe happily "guesses" joints that are outside the picture and reports them as visible.
+      // A joint that is not really inside the camera view is treated as not seen.
+      const inView = true;
+      return { x, y, v: inView ? (l.visibility ?? l.presence ?? 1) : 0 };
     });
     const lms = smoother.current.apply(lmsRaw);
     const feats = computeFeatures(lms, w / h);
-    const rules = evaluateRules(exId, feats, lms);
+    const ev = evaluateForm(exId, feats, lms, w / h);
 
-    let score: number | null = null;
-    if (postureModel && rules.visible) {
+    // The tiny posture-model is only an advisory signal now (it cannot see crossed arms etc.)
+    let aiScore: number | null = null;
+    if (postureModel && ev.visible) {
       const out = postureModel.runSync([buildPostureInput(feats, exId, EXERCISE_IDS)]);
-      score = (out[0] as Float32Array)[0];
+      aiScore = (out[0] as Float32Array)[0];
     }
-    const aiBad = score != null && score < 0.35;
-    const messages = [...rules.messages];
-    if (aiBad && messages.length === 0) messages.push('Form looks off - check your posture');
-    const isBad = rules.visible && (!rules.ok || aiBad);
-    const confirmedBad = debounce.current.push(isBad);
+    let sev: 0 | 1 | 2 = ev.status === 'bad' ? 2 : ev.status === 'warn' ? 1 : 0;
+    const messages = [...ev.messages];
+    if (ev.visible && sev === 0 && aiScore != null && aiScore < 0.35) {
+      sev = 1;
+      messages.push('Form looks off - check your posture');
+    }
+    let formScore = ev.visible ? ev.score : null;
+    if (formScore != null && aiScore != null && aiScore < 0.5) formScore = Math.min(formScore, 80);
 
-    if (runningRef.current && ex.rep && rules.visible) {
-      const ev = reps.current.update(avgFeature(feats, ex.rep.feature), ex.rep.low, ex.rep.high, Date.now());
-      if (ev === 'shallow' && exId !== 'jumping_jacks') showHint('Go deeper - full range of motion');
+    if (!ev.visible) {
+      filter.current.reset();
+      setFb({ landmarks: lms, status: 'unseen', messages, bad: new Set(), warn: new Set(), reps: reps.current.count, formScore: null, angle: null });
+      return;
+    }
+
+    let shown = filter.current.push(sev); // needs a few consistent frames to change colour: no flicker
+    if (messages.length) lastIssue.current = { messages, bad: ev.badJoints, warn: ev.warnJoints };
+    let issue = shown > 0 ? lastIssue.current : { messages: [], bad: new Set<number>(), warn: new Set<number>() };
+
+    const angle = ex.rep ? avgFeature(feats, ex.rep.feature) : null;
+    if (runningRef.current && ex.rep) {
+      const evRep = reps.current.update(angle, ex.rep.low, ex.rep.high, Date.now());
+      if (evRep === 'shallow' && exId !== 'jumping_jacks') shallowUntil.current = Date.now() + 2500;
+    }
+    // Half-rep: not counted, and the working joints turn amber with a clear instruction
+    if (ex.rep && Date.now() < shallowUntil.current && shown === 0) {
+      const joints = new Set<number>();
+      FEATURE_TRIPLETS[ex.rep.feature].forEach(i => { joints.add(i); joints.add(i + 1); });
+      shown = 1;
+      issue = { messages: ['Not deep enough - complete the full range of motion'], bad: new Set(), warn: joints };
     }
     setFb({
       landmarks: lms,
-      visible: rules.visible,
-      ok: !(confirmedBad || !rules.visible),
-      messages: confirmedBad || !rules.visible ? messages : [],
-      bad: confirmedBad ? rules.badJoints : new Set(),
+      status: shown === 2 ? 'bad' : shown === 1 ? 'warn' : 'good',
+      messages: issue.messages.slice(0, 2),
+      bad: shown === 2 ? issue.bad : new Set(),
+      warn: shown >= 1 ? issue.warn : new Set(),
       reps: reps.current.count,
-      score,
+      formScore,
+      angle,
     });
   }, [exId, ex, postureModel]);
 
@@ -125,14 +161,16 @@ export default function WorkoutScreen({ route, navigation }: NativeStackScreenPr
   const onLayout = (e: LayoutChangeEvent) => setSize({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height });
   const mm = String(Math.floor(seconds / 60)).padStart(2, '0'), ss = String(seconds % 60).padStart(2, '0');
   const refSrc = REFERENCE_VIDEOS[exId];
-  const idle = !running || (fb.ok && !ex.hold && fb.reps === 0);
+  const flagged = fb.status !== 'good';
+  const idle = !running || (!flagged && !ex.hold && fb.reps === 0);
   const banner = useMemo(() => {
-    if (!fb.ok) return fb.messages.join('\n');
+    if (flagged) return fb.messages.join('\n');
     if (hint) return hint;
-    if (!running) return 'Get your full body in frame, then press Start';
+    if (!running) return 'Get into position, then press Start';
     if (idle) return 'Ready - start your first rep';
     return 'Good form ✓';
-  }, [fb.ok, fb.messages, hint, running, idle]);
+  }, [flagged, fb.messages, hint, running, idle]);
+  const bannerColor = flagged ? STATUS_COLOR[fb.status] : hint ? 'rgba(245,158,11,0.9)' : idle ? 'rgba(75,85,99,0.9)' : STATUS_COLOR.good;
 
   if (!hasPermission) return <View style={s.center}><Text>Camera permission required.</Text></View>;
   if (loading) return <View style={s.center}><ActivityIndicator /><Text>Loading models…</Text></View>;
@@ -142,14 +180,18 @@ export default function WorkoutScreen({ route, navigation }: NativeStackScreenPr
     <View style={s.root}>
       <View style={s.half} onLayout={onLayout}>
         <MediapipeCamera style={StyleSheet.absoluteFill} solution={solution} activeCamera="front" resizeMode="cover" />
-        <SkeletonOverlay landmarks={fb.landmarks} width={size.w} height={size.h} ok={fb.ok} bad={fb.bad} />
-        <View style={[s.banner, { backgroundColor: !fb.ok ? 'rgba(239,68,68,0.9)' : hint ? 'rgba(245,158,11,0.9)' : idle ? 'rgba(75,85,99,0.9)' : 'rgba(34,197,94,0.85)' }]}>
+        <SkeletonOverlay landmarks={fb.landmarks} width={size.w} height={size.h} status={fb.status} bad={fb.bad} warn={fb.warn} />
+        <View style={[s.banner, { backgroundColor: bannerColor }]}>
           <Text style={s.bannerText}>{banner}</Text>
         </View>
         <View style={s.hud}>
           <Text style={s.hudText}>{mm}:{ss}</Text>
           {!ex.hold && <Text style={s.hudText}>Reps {fb.reps}</Text>}
-          {fb.score != null && <Text style={s.hudSmall}>AI {(fb.score * 100).toFixed(0)}%</Text>}
+          {fb.formScore != null && (
+            <Text style={[s.hudSmall, { color: fb.formScore >= 85 ? '#86efac' : fb.formScore >= 60 ? '#fcd34d' : '#fca5a5' }]}>
+              Form {fb.formScore}%
+            </Text>
+          )}
         </View>
       </View>
 
@@ -157,7 +199,7 @@ export default function WorkoutScreen({ route, navigation }: NativeStackScreenPr
         {refSrc ? (
           <Video source={refSrc} style={StyleSheet.absoluteFill} repeat muted resizeMode="contain" />
         ) : (
-          <ReferenceAvatar exerciseId={exId} />
+          <ReferenceAvatar exerciseId={exId} liveAngle={fb.angle} />
         )}
         <View style={s.controls}>
           <Pressable style={[s.btn, { backgroundColor: running ? '#f59e0b' : '#22c55e' }]} onPress={() => setRunning(r => !r)}>
@@ -180,7 +222,7 @@ const s = StyleSheet.create({
   bannerText: { color: '#fff', fontWeight: '700', textAlign: 'center' },
   hud: { position: 'absolute', top: 40, left: 12, gap: 2 },
   hudText: { color: '#fff', fontSize: 22, fontWeight: '800', textShadowColor: '#000', textShadowRadius: 4 },
-  hudSmall: { color: '#fff', fontSize: 13 },
+  hudSmall: { color: '#fff', fontSize: 14, fontWeight: '700', textShadowColor: '#000', textShadowRadius: 4 },
   controls: { position: 'absolute', bottom: 12, left: 0, right: 0, flexDirection: 'row', justifyContent: 'center', gap: 12 },
   btn: { paddingHorizontal: 22, paddingVertical: 12, borderRadius: 24 },
   btnText: { color: '#fff', fontWeight: '700' },

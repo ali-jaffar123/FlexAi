@@ -1,33 +1,45 @@
-import React, { useEffect, useState } from 'react';
-import { LayoutChangeEvent, StyleSheet, Text, View } from 'react-native';
-import Svg, { Circle, Line } from 'react-native-svg';
-import {
-  HEAD_R, REFERENCE_CUES, REFERENCE_PERIOD_MS, getBounds, getFrame, hasReference,
-} from '../reference/kinematics';
+import React, { useEffect, useRef, useState } from 'react';
+import { LayoutChangeEvent, Pressable, StyleSheet, Text, View } from 'react-native';
+import { REFERENCE_CUES, REFERENCE_PERIOD_MS, hasReference } from '../reference/kinematics';
+import { EXERCISES, ExerciseId } from '../data/exercises';
+import AvatarCanvas, { TARGETS } from './AvatarCanvas';
 
-const NEAR = '#38bdf8';
-const FAR = '#64748b';
-const ACCENT = '#fbbf24';
-const GROUND = '#334155';
+/** [moving toward the peak, moving back] */
+const PHASES: Record<string, [string, string]> = {
+  push_up: ['LOWER', 'PUSH UP'], squat: ['SIT DOWN', 'STAND UP'], lunges: ['STEP DOWN', 'DRIVE UP'],
+  plank: ['HOLD', 'HOLD'], jumping_jacks: ['OPEN', 'CLOSE'], bicep_curls: ['CURL UP', 'LOWER SLOWLY'],
+  shoulder_press: ['PRESS UP', 'LOWER'], deadlifts: ['HINGE DOWN', 'STAND TALL'],
+  russian_twists: ['TWIST', 'TWIST BACK'], pull_ups: ['PULL UP', 'LOWER SLOWLY'],
+};
+const ANGLE_NAME: Record<string, string> = { elbow: 'Elbow', knee: 'Knee', hip: 'Hip', shoulder: 'Shoulder', body: 'Body' };
 
-type Props = { exerciseId: string; bottomInset?: number };
+type Props = {
+  exerciseId: string;
+  /** space kept free at the bottom for the Start/Pause buttons */
+  bottomInset?: number;
+  /** the user's live angle for this exercise's key joint, so they can compare with the target range */
+  liveAngle?: number | null;
+};
 
-/** Animated "correct form" figure. Loops start -> peak -> start so the user can copy the movement. */
-export default function ReferenceAvatar({ exerciseId, bottomInset = 84 }: Props) {
+/** Animated "correct form" coach. Loops start -> peak -> start so the user can copy the movement. */
+export default function ReferenceAvatar({ exerciseId, bottomInset = 104, liveAngle }: Props) {
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const [u, setU] = useState(0);
+  const [phase, setPhase] = useState(0); // 0..1 through one full cycle
+  const [slow, setSlow] = useState(false);
+  const slowRef = useRef(slow);
+  slowRef.current = slow;
 
   useEffect(() => {
     const period = REFERENCE_PERIOD_MS[exerciseId] ?? 3000;
-    const start = Date.now();
     let raf = 0;
-    let last = 0;
+    let acc = 0;
+    let lastT = Date.now();
+    let lastDraw = 0;
     const tick = () => {
       const now = Date.now();
-      if (now - last >= 33) { // ~30 fps is plenty for a stick figure
-        last = now;
-        setU(0.5 - 0.5 * Math.cos((2 * Math.PI * ((now - start) % period)) / period));
-      }
+      acc = (acc + ((now - lastT) * (slowRef.current ? 0.5 : 1)) / period) % 1; // accumulated, so toggling speed never jumps
+      lastT = now;
+      if (now - lastDraw >= 33) { lastDraw = now; setPhase(acc); } // ~30 fps is plenty
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -40,55 +52,67 @@ export default function ReferenceAvatar({ exerciseId, bottomInset = 84 }: Props)
     return <View style={s.fill} onLayout={onLayout}><Text style={s.empty}>No reference for this exercise yet</Text></View>;
   }
 
-  const frame = getFrame(exerciseId, u);
-  const b = getBounds(exerciseId);
-  const bw = b.maxX - b.minX, bh = b.maxY - b.minY;
-  const areaTop = 62;
-  const areaH = Math.max(size.h - areaTop - bottomInset, 60);
-  const areaW = Math.max(size.w - 32, 60);
-  const scale = Math.min(areaW / bw, areaH / bh);
-  const ox = (size.w - bw * scale) / 2;
-  const oy = areaTop + (areaH - bh * scale) / 2;
-  const sx = (x: number) => ox + (x - b.minX) * scale;
-  const sy = (y: number) => oy + (b.maxY - y) * scale;
-
-  const far = frame.bones.filter(x => x.far);
-  const near = frame.bones.filter(x => !x.far);
+  const u = 0.5 - 0.5 * Math.cos(2 * Math.PI * phase);
+  const heading = phase < 0.5 ? 'peak' : 'start';
+  const pulse = 0.5 + 0.5 * Math.sin(2 * Math.PI * phase * 2);
+  const ex = EXERCISES[exerciseId as ExerciseId];
+  const label = PHASES[exerciseId]?.[heading === 'peak' ? 0 : 1] ?? '';
+  const feature = ex?.rep?.feature ?? ex?.rules?.[0]?.feature;
+  const range = ex?.rep;
+  const inRange = range && liveAngle != null ? liveAngle >= range.low - 12 && liveAngle <= range.high + 12 : null;
 
   return (
-    <View style={s.fill} onLayout={onLayout} pointerEvents="none">
-      <Text style={s.label}>CORRECT FORM</Text>
-      <Text style={s.cue}>{REFERENCE_CUES[exerciseId]}</Text>
+    <View style={s.fill} onLayout={onLayout} pointerEvents="box-none">
       {size.w > 0 && (
-        <Svg width={size.w} height={size.h} style={StyleSheet.absoluteFill}>
-          {frame.groundY !== undefined && (
-            <Line x1={16} x2={size.w - 16} y1={sy(frame.groundY)} y2={sy(frame.groundY)} stroke={GROUND} strokeWidth={3} />
-          )}
-          {frame.lines.map((l, i) => (
-            <Line key={`l${i}`} x1={sx(l.a.x)} y1={sy(l.a.y)} x2={sx(l.b.x)} y2={sy(l.b.y)} stroke={ACCENT} strokeWidth={5} strokeLinecap="round" />
-          ))}
-          {far.map((bo, i) => (
-            <Line key={`f${i}`} x1={sx(bo.a.x)} y1={sy(bo.a.y)} x2={sx(bo.b.x)} y2={sy(bo.b.y)} stroke={FAR} strokeWidth={5} strokeLinecap="round" />
-          ))}
-          {near.map((bo, i) => (
-            <Line key={`n${i}`} x1={sx(bo.a.x)} y1={sy(bo.a.y)} x2={sx(bo.b.x)} y2={sy(bo.b.y)} stroke={NEAR} strokeWidth={6} strokeLinecap="round" />
-          ))}
-          {near.map((bo, i) => (
-            <Circle key={`j${i}`} cx={sx(bo.b.x)} cy={sy(bo.b.y)} r={4.5} fill="#e0f2fe" />
-          ))}
-          <Circle cx={sx(frame.head.x)} cy={sy(frame.head.y)} r={HEAD_R * scale} stroke={NEAR} strokeWidth={5} fill="none" />
-          {frame.rings.map((r, i) => (
-            <Circle key={`r${i}`} cx={sx(r.c.x)} cy={sy(r.c.y)} r={r.r * scale} stroke={ACCENT} strokeWidth={5} fill="none" />
-          ))}
-        </Svg>
+        <AvatarCanvas exerciseId={exerciseId} w={size.w} h={size.h} u={u} heading={heading} pulse={pulse} bottomInset={bottomInset} />
       )}
+
+      <View style={s.header} pointerEvents="none">
+        <Text style={s.label}>CORRECT FORM</Text>
+        <Text style={s.cue}>{REFERENCE_CUES[exerciseId]}</Text>
+        <Text style={s.target}>◉ {TARGETS[exerciseId]?.label}</Text>
+      </View>
+
+      <View style={s.topRight} pointerEvents="box-none">
+        <View style={s.phaseChip}><Text style={s.phaseText}>{label}</Text></View>
+        <Pressable onPress={() => setSlow(v => !v)} style={[s.speedChip, slow && s.speedOn]} hitSlop={8}>
+          <Text style={s.speedText}>{slow ? '0.5× slow' : '1× speed'}</Text>
+        </Pressable>
+      </View>
+
+      <View style={[s.footer, { bottom: bottomInset - 36 }]} pointerEvents="none">
+        {range && feature ? (
+          <View style={[s.angleChip, inRange === false && s.angleBad, inRange === true && s.angleGood]}>
+            <Text style={s.angleText}>
+              {ANGLE_NAME[feature] ?? 'Angle'} {range.low}°–{range.high}°
+              {liveAngle != null ? `   ·   you ${Math.round(liveAngle)}°` : ''}
+            </Text>
+          </View>
+        ) : null}
+        <View style={s.track}><View style={[s.fillBar, { width: `${Math.round(u * 100)}%` }]} /></View>
+      </View>
     </View>
   );
 }
 
 const s = StyleSheet.create({
   fill: { ...StyleSheet.absoluteFillObject },
-  label: { position: 'absolute', top: 8, left: 14, color: '#38bdf8', fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
-  cue: { position: 'absolute', top: 24, left: 14, right: 14, color: '#cbd5e1', fontSize: 13, lineHeight: 17 },
+  header: { position: 'absolute', top: 8, left: 14, right: 130 },
+  label: { color: '#38bdf8', fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
+  cue: { color: '#cbd5e1', fontSize: 13, lineHeight: 17, marginTop: 2 },
+  target: { color: '#fbbf24', fontSize: 11, fontWeight: '700', marginTop: 4 },
+  topRight: { position: 'absolute', top: 8, right: 12, alignItems: 'flex-end', gap: 6 },
+  phaseChip: { backgroundColor: 'rgba(56,189,248,0.18)', borderColor: '#38bdf8', borderWidth: 1, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 4 },
+  phaseText: { color: '#e0f2fe', fontSize: 11, fontWeight: '800', letterSpacing: 0.8 },
+  speedChip: { backgroundColor: 'rgba(148,163,184,0.15)', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 4 },
+  speedOn: { backgroundColor: 'rgba(251,191,36,0.25)' },
+  speedText: { color: '#e2e8f0', fontSize: 11, fontWeight: '700' },
+  footer: { position: 'absolute', left: 16, right: 16, alignItems: 'center', gap: 8 },
+  angleChip: { backgroundColor: 'rgba(30,41,59,0.9)', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 5, borderWidth: 1, borderColor: '#334155' },
+  angleGood: { borderColor: '#22c55e' },
+  angleBad: { borderColor: '#f59e0b' },
+  angleText: { color: '#e2e8f0', fontSize: 12, fontWeight: '700' },
+  track: { alignSelf: 'stretch', height: 4, borderRadius: 2, backgroundColor: '#1f2937', overflow: 'hidden' },
+  fillBar: { height: 4, backgroundColor: '#38bdf8' },
   empty: { color: '#9ca3af', textAlign: 'center', marginTop: 80 },
 });

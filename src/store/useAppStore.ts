@@ -3,7 +3,7 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Activity, Sex } from '../utils/calories';
 
-export type Profile = { heightCm: number; weightKg: number; age: number; sex: Sex; activity: Activity };
+export type Profile = { heightCm: number; weightKg: number; age: number; sex: Sex; activity: Activity; /** daily workout kcal target */ goalKcal?: number };
 export type WorkoutLog = { id: string; exerciseId: string; date: string; seconds: number; reps: number; kcal: number };
 
 type State = {
